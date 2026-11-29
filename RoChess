@@ -1,0 +1,1203 @@
+-- Enhanced Chess Bot Script (Built on ReplicatedStorage.Chess + WindUI)
+local replicatedStorage = game:GetService("ReplicatedStorage")
+local httpService = game:GetService("HttpService")
+local userInputService = game:GetService("UserInputService")
+local players = game:GetService("Players")
+
+local chess = replicatedStorage:WaitForChild("Chess", 15)
+if not chess then
+    error("ReplicatedStorage.Chess wasn't found")
+end
+
+local engine = require(chess:WaitForChild("Engine"))
+local bot = require(chess:WaitForChild("Bot"))
+
+if type(loadstring) ~= "function" then
+    error("get a better executor that supports game:HttpGet")
+end
+
+local windUI
+local loaded, loadError = pcall(function()
+    windUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+end)
+
+if not loaded or not windUI then
+    error("wind ui coundt load: " .. tostring(loadError))
+end
+
+local config_dir = "configs_yse"
+local meta_file = "bestconfig.json"
+
+local highlight_green = Color3.fromRGB(50, 205, 50)
+local highlight_blue  = Color3.fromRGB(30, 144, 255)
+local promotion_types = { q = 5, r = 4, b = 3, n = 2 }
+
+local state = {
+    autoPlay = false,
+    model = "vortex bot",
+    playDelay = 0.35,
+    humanizeJitter = 0.15,
+    depth = 12,
+    autoPlayChoice = "first best",
+    showBest = false,
+    showSecond = false,
+    showFloatingBtn = true,
+    autoloadConfig = false,
+    currentConfig = "",
+    controller = nil,
+    lastScan = 0,
+    scanError = nil,
+    workerRunning = false,
+    destroyed = false,
+    analysisBusy = false,
+    analysisStartedAt = 0,
+    analysisToken = 0,
+    currentSession = nil,
+    lastAutoFen = nil,
+    lastFailFen = nil,
+    best = nil,
+    secondBest = nil
+}
+
+local ui = {}
+
+local function notify(title, content, icon)
+    pcall(function()
+        windUI:Notify({ Title = title, Content = content, Icon = icon or "info", Duration = 3 })
+    end)
+end
+
+local function ensureDir()
+    if type(makefolder) == "function" and type(isfolder) == "function" then
+        if not isfolder(config_dir) then
+            makefolder(config_dir)
+        end
+    end
+end
+
+local function listConfigs()
+    ensureDir()
+    local list = {}
+    if type(listfiles) == "function" then
+        local files = listfiles(config_dir)
+        if type(files) == "table" then
+            for _, f in ipairs(files) do
+                local name = string.match(f, "[^/\\]+$")
+                if name then
+                    name = string.match(name, "^(.+)%.json$")
+                    if name and name ~= "" then
+                        table.insert(list, name)
+                    end
+                end
+            end
+        end
+    end
+    table.sort(list)
+    return list
+end
+
+local function saveConfig(name, data)
+    ensureDir()
+    if type(writefile) ~= "function" then return false end
+    local path = config_dir .. "/" .. name .. ".json"
+    writefile(path, httpService:JSONEncode(data))
+    return true
+end
+
+local function loadConfig(name)
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then return nil end
+    local path = config_dir .. "/" .. name .. ".json"
+    if not isfile(path) then return nil end
+    local content = readfile(path)
+    if type(content) ~= "string" then return nil end
+    local okDec, data = pcall(function() return httpService:JSONDecode(content) end)
+    if not okDec or type(data) ~= "table" then return nil end
+    return data
+end
+
+local function deleteConfig(name)
+    if type(delfile) == "function" then
+        delfile(config_dir .. "/" .. name .. ".json")
+    end
+end
+
+local function saveMeta()
+    if type(writefile) ~= "function" then return end
+    local meta = {
+        autoloadConfig = state.autoloadConfig,
+        currentConfig = state.currentConfig
+    }
+    writefile(meta_file, httpService:JSONEncode(meta))
+end
+
+local function loadMeta()
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then return end
+    if not isfile(meta_file) then return end
+    local content = readfile(meta_file)
+    if type(content) ~= "string" then return end
+    local okDec, data = pcall(function() return httpService:JSONDecode(content) end)
+    if not okDec or type(data) ~= "table" then return end
+    if type(data.autoloadConfig) == "boolean" then state.autoloadConfig = data.autoloadConfig end
+    if type(data.currentConfig) == "string" then state.currentConfig = data.currentConfig end
+end
+
+local function applyConfigData(data)
+    if type(data) ~= "table" then return end
+    if type(data.autoPlay) == "boolean" then state.autoPlay = data.autoPlay end
+    if type(data.model) == "string" then state.model = data.model:lower() end
+    if type(data.autoPlayChoice) == "string" then state.autoPlayChoice = data.autoPlayChoice:lower() end
+    if type(data.playDelay) == "number" then state.playDelay = math.clamp(data.playDelay, 0.1, 2) end
+    if type(data.humanizeJitter) == "number" then state.humanizeJitter = math.clamp(data.humanizeJitter, 0, 0.75) end
+    if type(data.depth) == "number" then state.depth = math.clamp(math.floor(data.depth), 4, 24) end
+    if type(data.showBest) == "boolean" then state.showBest = data.showBest end
+    if type(data.showSecond) == "boolean" then state.showSecond = data.showSecond end
+end
+
+local function getCurrentConfigData()
+    return {
+        autoPlay = state.autoPlay,
+        model = state.model,
+        playDelay = state.playDelay,
+        humanizeJitter = state.humanizeJitter,
+        depth = state.depth,
+        autoPlayChoice = state.autoPlayChoice,
+        showBest = state.showBest,
+        showSecond = state.showSecond
+    }
+end
+
+local function setControl(component, value)
+    if not component then return end
+    pcall(function() component:Set(value) end)
+    pcall(function() component:SetValue(value) end)
+end
+
+local function refreshDropdown(component, values, currentValue)
+    if not component then return end
+    pcall(function() component:Refresh(values, true) end)
+    if currentValue ~= nil then
+        pcall(function() component:Set(currentValue) end)
+    end
+end
+
+local invalidateAnalysis, isController, getUpvalueValues, findController, getPosition, currentFen, isMyTurn, moveBlockReason, clearArrows, clearBestArrow, clearSecondArrow, isArrowIntact, drawArrow, analyzeVortexBot, analyzeChessApi, analyzePosition, sendUciMove, startWorker, runAnalysis, setAutoPlay, playSingleBestMoveNow
+
+loadMeta()
+if state.autoloadConfig and state.currentConfig ~= "" then
+    local data = loadConfig(state.currentConfig)
+    if data then applyConfigData(data) end
+end
+state.model = state.model:lower()
+if state.model == "lichess" then state.model = "chess api" end
+
+local Window = windUI:CreateWindow({
+    Title = "rochess - custom edition",
+    Author = "custom chess assistant",
+    Icon = "cpu",
+    Folder = "rochess_custom_cfg",
+    Size = UDim2.fromOffset(590, 510),
+    MinSize = Vector2.new(500, 400),
+    Theme = "Dark",
+    Resizable = true,
+    HideSearchBar = false,
+    ScrollBarEnabled = true
+})
+
+pcall(function()
+    Window:SetToggleKey(Enum.KeyCode.K)
+end)
+
+-- ปุ่มลอยเล็กๆ สำหรับมือถือ / กดไว (Toggle UI & Auto Move)
+local floatingGui
+local function createFloatingControls()
+    local localPlayer = players.LocalPlayer
+    local playerGui = localPlayer and localPlayer:FindFirstChildOfClass("PlayerGui")
+    local coreGui = game:GetService("CoreGui")
+    local parentTarget = (pcall(function() return coreGui.Name end) and coreGui) or playerGui
+    if not parentTarget then return end
+
+    if parentTarget:FindFirstChild("CustomChessFloatGui") then
+        parentTarget.CustomChessFloatGui:Destroy()
+    end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "CustomChessFloatGui"
+    sg.ResetOnSpawn = false
+    sg.Enabled = state.showFloatingBtn
+    sg.Parent = parentTarget
+
+    local uiBtn = Instance.new("TextButton")
+    uiBtn.Name = "ToggleUiBtn"
+    uiBtn.Size = UDim2.new(0, 44, 0, 44)
+    uiBtn.Position = UDim2.new(0.88, -22, 0.25, 0)
+    uiBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+    uiBtn.BorderColor3 = Color3.fromRGB(160, 190, 255)
+    uiBtn.BorderSizePixel = 2
+    uiBtn.Text = "UI"
+    uiBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    uiBtn.Font = Enum.Font.GothamBold
+    uiBtn.TextSize = 12
+    uiBtn.Parent = sg
+
+    local c1 = Instance.new("UICorner")
+    c1.CornerRadius = UDim.new(0, 10)
+    c1.Parent = uiBtn
+
+    local autoBtn = Instance.new("TextButton")
+    autoBtn.Name = "QuickAutoBtn"
+    autoBtn.Size = UDim2.new(0, 44, 0, 44)
+    autoBtn.Position = UDim2.new(0.88, -22, 0.34, 0)
+    autoBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+    autoBtn.BorderColor3 = Color3.fromRGB(220, 90, 90)
+    autoBtn.BorderSizePixel = 2
+    autoBtn.Text = "AUTO\nOFF"
+    autoBtn.TextColor3 = Color3.fromRGB(255, 110, 110)
+    autoBtn.Font = Enum.Font.GothamBold
+    autoBtn.TextSize = 10
+    autoBtn.Parent = sg
+
+    local c2 = Instance.new("UICorner")
+    c2.CornerRadius = UDim.new(0, 10)
+    c2.Parent = autoBtn
+
+    local function syncAutoBtn()
+        if state.autoPlay then
+            autoBtn.Text = "AUTO\nON"
+            autoBtn.TextColor3 = Color3.fromRGB(110, 255, 130)
+            autoBtn.BackgroundColor3 = Color3.fromRGB(22, 65, 32)
+            autoBtn.BorderColor3 = Color3.fromRGB(110, 255, 130)
+        else
+            autoBtn.Text = "AUTO\nOFF"
+            autoBtn.TextColor3 = Color3.fromRGB(255, 110, 110)
+            autoBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+            autoBtn.BorderColor3 = Color3.fromRGB(220, 90, 90)
+        end
+    end
+
+    local function makeDraggable(btn)
+        local dragging, dragInput, dragStart, startPos, moved
+        btn.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+                dragging = true
+                moved = false
+                dragStart = input.Position
+                startPos = btn.Position
+                input.Changed:Connect(function()
+                    if input.UserInputState == Enum.UserInputState.End then
+                        dragging = false
+                    end
+                end)
+            end
+        end)
+        btn.InputChanged:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+                dragInput = input
+            end
+        end)
+        userInputService.InputChanged:Connect(function(input)
+            if input == dragInput and dragging then
+                local delta = input.Position - dragStart
+                if delta.Magnitude > 5 then
+                    moved = true
+                end
+                btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            end
+        end)
+        return function() return moved end
+    end
+
+    local uiMoved = makeDraggable(uiBtn)
+    local autoMoved = makeDraggable(autoBtn)
+
+    uiBtn.MouseButton1Click:Connect(function()
+        if uiMoved() then return end
+        pcall(function()
+            if Window.Toggle then
+                Window:Toggle()
+            end
+        end)
+    end)
+
+    autoBtn.MouseButton1Click:Connect(function()
+        if autoMoved() then return end
+        setAutoPlay(not state.autoPlay)
+        setControl(ui.autoPlayToggle, state.autoPlay)
+        syncAutoBtn()
+    end)
+
+    floatingGui = {
+        Gui = sg,
+        SyncAuto = syncAutoBtn
+    }
+    syncAutoBtn()
+end
+
+createFloatingControls()
+
+local VortexTab = Window:Tab({ Title = "main", Icon = "cpu" })
+local ClosetTab = Window:Tab({ Title = "visuals", Icon = "shirt" })
+local SettingsTab = Window:Tab({ Title = "settings", Icon = "settings" })
+
+local VortexSection = VortexTab:Section({ Title = "engine & auto", Box = true, Opened = true })
+local ClosetSection = ClosetTab:Section({ Title = "visuals", Box = true, Opened = true })
+local ConfigsSection = SettingsTab:Section({ Title = "config options", Box = true, Opened = true })
+local AutoSection = SettingsTab:Section({ Title = "auto load & ui", Box = true, Opened = true })
+
+ui.autoPlayToggle = VortexSection:Toggle({
+    Title = "auto move",
+    Desc = "let bots play automatically",
+    Value = state.autoPlay,
+    Callback = function(value)
+        setAutoPlay(value)
+    end
+})
+
+setAutoPlay = function(value)
+    if state.autoPlay == value then return end
+    state.autoPlay = value
+    if floatingGui and floatingGui.SyncAuto then
+        floatingGui.SyncAuto()
+    end
+    if value then
+        state.lastAutoFen = nil
+        startWorker()
+        notify("auto move", "enabled", "play")
+    else
+        notify("auto move", "disabled", "circle-stop")
+    end
+end
+
+VortexSection:Button({
+    Title = "play single move now",
+    Desc = "calculate and play one move right now",
+    Icon = "zap",
+    Callback = function()
+        playSingleBestMoveNow()
+    end
+})
+
+ui.autoPlayKeybind = VortexSection:Keybind({
+    Title = "auto move keybind",
+    Desc = "keybind to toggle automove",
+    Value = Enum.KeyCode.J,
+    Callback = function()
+        local newValue = not state.autoPlay
+        setAutoPlay(newValue)
+        setControl(ui.autoPlayToggle, newValue)
+    end
+})
+
+ui.modelDropdown = VortexSection:Dropdown({
+    Title = "engine options",
+    Desc = "pick the chess engine source",
+    Values = { "vortex bot", "chess api" },
+    Value = state.model,
+    Callback = function(value)
+        state.model = value
+        invalidateAnalysis(true)
+        clearArrows()
+        notify("engine changed", "using " .. value, "cpu")
+    end
+})
+
+ui.moveDelaySlider = VortexSection:Slider({
+    Title = "move delay",
+    Desc = "base delay before playing a move",
+    Step = 0.05,
+    Value = { Min = 0.1, Max = 2, Default = state.playDelay },
+    Callback = function(value)
+        state.playDelay = math.clamp(tonumber(value) or 0.35, 0.1, 2)
+    end
+})
+
+ui.jitterSlider = VortexSection:Slider({
+    Title = "humanize jitter",
+    Desc = "random extra delay up to this value",
+    Step = 0.05,
+    Value = { Min = 0, Max = 0.75, Default = state.humanizeJitter },
+    Callback = function(value)
+        state.humanizeJitter = math.clamp(tonumber(value) or 0.15, 0, 0.75)
+    end
+})
+
+ui.depthSlider = VortexSection:Slider({
+    Title = "thinking depth",
+    Desc = "higher = stronger calculation",
+    Step = 1,
+    Value = { Min = 4, Max = 24, Default = state.depth },
+    Callback = function(value)
+        state.depth = math.clamp(math.floor(tonumber(value) or 12), 4, 24)
+        invalidateAnalysis(true)
+        clearArrows()
+    end
+})
+
+ui.autoPlayDropdown = VortexSection:Dropdown({
+    Title = "auto play choice",
+    Desc = "pick first best or second best move",
+    Values = { "first best", "second best" },
+    Value = state.autoPlayChoice,
+    Callback = function(value)
+        state.autoPlayChoice = value
+        state.lastAutoFen = nil
+        notify("auto play choice", value, "move")
+    end
+})
+
+ui.showBestToggle = ClosetSection:Toggle({
+    Title = "show best move",
+    Desc = "highlight best move (green)",
+    Value = state.showBest,
+    Callback = function(value)
+        state.showBest = value
+        local app = state.controller
+        if not value then
+            clearBestArrow(app)
+        end
+        if value and not state.workerRunning then
+            startWorker()
+        end
+    end
+})
+
+ui.showSecondToggle = ClosetSection:Toggle({
+    Title = "show second best move",
+    Desc = "highlight second best move (blue)",
+    Value = state.showSecond,
+    Callback = function(value)
+        state.showSecond = value
+        local app = state.controller
+        if not value then
+            clearSecondArrow(app)
+        end
+        if value and not state.workerRunning then
+            startWorker()
+        end
+    end
+})
+
+ClosetSection:Button({
+    Title = "clear board arrows",
+    Desc = "remove all drawn move indicators",
+    Icon = "eraser",
+    Callback = function()
+        clearArrows()
+        notify("visuals", "arrows cleared", "check")
+    end
+})
+
+local configNameInput = ""
+ui.chooseConfigDropdown = nil
+
+ConfigsSection:Input({
+    Title = "name config",
+    Desc = "name for new config",
+    Value = "",
+    InputIcon = "pen",
+    Type = "Input",
+    Placeholder = "custom-config",
+    Callback = function(value)
+        configNameInput = tostring(value or "")
+    end
+})
+
+ConfigsSection:Button({
+    Title = "create config",
+    Icon = "file-plus",
+    Callback = function()
+        local name = configNameInput
+        if name == "" then
+            notify("no name", "choose a name", "circle-alert")
+            return
+        end
+        if saveConfig(name, getCurrentConfigData()) then
+            state.currentConfig = name
+            saveMeta()
+            notify("config created", name, "check")
+            refreshDropdown(ui.chooseConfigDropdown, listConfigs(), name)
+        else
+            notify("uh oh", "creating config failed", "circle-alert")
+        end
+    end
+})
+
+ui.chooseConfigDropdown = ConfigsSection:Dropdown({
+    Title = "choose config",
+    Desc = "load saved config",
+    Values = listConfigs(),
+    Value = state.currentConfig,
+    Callback = function(value)
+        state.currentConfig = value
+        local data = loadConfig(value)
+        if data then
+            applyConfigData(data)
+            setControl(ui.autoPlayToggle, state.autoPlay)
+            setControl(ui.modelDropdown, state.model)
+            setControl(ui.moveDelaySlider, state.playDelay)
+            setControl(ui.jitterSlider, state.humanizeJitter)
+            setControl(ui.depthSlider, state.depth)
+            setControl(ui.autoPlayDropdown, state.autoPlayChoice)
+            setControl(ui.showBestToggle, state.showBest)
+            setControl(ui.showSecondToggle, state.showSecond)
+            if floatingGui and floatingGui.SyncAuto then
+                floatingGui.SyncAuto()
+            end
+            invalidateAnalysis(true)
+            clearArrows()
+            saveMeta()
+            if state.autoPlay or state.showBest or state.showSecond then
+                startWorker()
+            end
+            notify("config loaded", value, "check")
+        end
+    end
+})
+
+ConfigsSection:Button({
+    Title = "overwrite config",
+    Icon = "save",
+    Callback = function()
+        if state.currentConfig == "" then
+            notify("no config", "select a config first", "circle-alert")
+            return
+        end
+        if saveConfig(state.currentConfig, getCurrentConfigData()) then
+            notify("saved", state.currentConfig, "check")
+        else
+            notify("save failed", "could not save config", "circle-alert")
+        end
+    end
+})
+
+ConfigsSection:Button({
+    Title = "delete config",
+    Icon = "trash",
+    Callback = function()
+        if state.currentConfig == "" then
+            notify("no config", "select a config first", "circle-alert")
+            return
+        end
+        deleteConfig(state.currentConfig)
+        local deleted = state.currentConfig
+        state.currentConfig = ""
+        saveMeta()
+        refreshDropdown(ui.chooseConfigDropdown, listConfigs(), "")
+        notify("config deleted", deleted, "check")
+    end
+})
+
+ui.autoloadConfigToggle = AutoSection:Toggle({
+    Title = "autoload config",
+    Desc = "automatically load selected config on start",
+    Value = state.autoloadConfig,
+    Callback = function(value)
+        state.autoloadConfig = value
+        saveMeta()
+        notify("autoload config", value and "on" or "off", value and "check" or "x")
+    end
+})
+
+AutoSection:Toggle({
+    Title = "floating quick buttons",
+    Desc = "show draggable UI & AUTO buttons on screen",
+    Value = state.showFloatingBtn,
+    Callback = function(value)
+        state.showFloatingBtn = value
+        if floatingGui and floatingGui.Gui then
+            floatingGui.Gui.Enabled = value
+        end
+    end
+})
+
+notify("ready", "chess assistant initialized", "check")
+
+invalidateAnalysis = function(clearSecondBest)
+    state.best = nil
+    if clearSecondBest then
+        state.secondBest = nil
+    end
+    state.lastAutoFen = nil
+    state.lastFailFen = nil
+end
+
+isController = function(value)
+    if type(value) ~= "table" then return false end
+    local board = value.board
+    if type(board) ~= "table" then return false end
+    if type(value.render) ~= "function"
+        or type(value.onBoardMove) ~= "function"
+        or type(value.setSession) ~= "function" then
+        return false
+    end
+    return type(board.setTint) == "function" and type(board.setArrow) == "function"
+end
+
+getUpvalueValues = function(fn)
+    local values = {}
+    if type(debug) == "table" and type(debug.getupvalues) == "function" then
+        local ok, result = pcall(function() return debug.getupvalues(fn) end)
+        if ok and type(result) == "table" then
+            for _, v in pairs(result) do table.insert(values, v) end
+        end
+    end
+    if #values == 0 and type(debug) == "table" and type(debug.getupvalue) == "function" then
+        for i = 1, 60 do
+            local ok, name, val = pcall(function() return debug.getupvalue(fn, i) end)
+            if not ok or name == nil then break end
+            table.insert(values, val ~= nil and val or name)
+        end
+    end
+    return values
+end
+
+findController = function(force)
+    if state.controller and isController(state.controller) then
+        return state.controller
+    end
+    if not force and os.clock() - state.lastScan < 1 then
+        return nil
+    end
+    state.lastScan = os.clock()
+    state.controller = nil
+    state.scanError = nil
+
+    if type(getgc) ~= "function" then
+        state.scanError = "executor doesnt expose getgc"
+        return nil
+    end
+
+    local objects = getgc(true)
+    if type(objects) ~= "table" then
+        objects = getgc()
+    end
+    if type(objects) ~= "table" then
+        return nil
+    end
+
+    for _, obj in pairs(objects) do
+        if isController(obj) then
+            state.controller = obj
+            return obj
+        end
+    end
+
+    for _, obj in pairs(objects) do
+        if type(obj) == "function" then
+            for _, upv in ipairs(getUpvalueValues(obj)) do
+                if isController(upv) then
+                    state.controller = upv
+                    return upv
+                end
+            end
+        end
+    end
+
+    return nil
+end
+
+getPosition = function(app)
+    if not app then
+        return nil, nil
+    end
+    local session = app.session
+    if type(session) ~= "table" then
+        return nil, nil
+    end
+    if type(session.engine) ~= "table" or type(session.engine.getFen) ~= "function" then
+        return session, nil
+    end
+    local fen = session.engine:getFen()
+    if type(fen) ~= "string" or fen == "" then
+        return session, nil
+    end
+    return session, fen
+end
+
+currentFen = function(session)
+    if not session or type(session.engine) ~= "table" then return nil end
+    local fen = session.engine:getFen()
+    if type(fen) == "string" then return fen end
+    return nil
+end
+
+isMyTurn = function(session)
+    if not session then return false end
+    if type(session.isMyTurn) == "function" then
+        local r = session:isMyTurn()
+        if type(r) == "boolean" then return r end
+    end
+    local fen = currentFen(session)
+    local side = fen and string.match(fen, "^[^ ]+%s+([wb])")
+    local sideValue = side == "w" and 1 or side == "b" and -1 or nil
+    return sideValue ~= nil and session.myColor ~= nil and sideValue == session.myColor
+end
+
+moveBlockReason = function(session)
+    if not session then return true end
+    if session.over then return true end
+    if type(session.ucis) == "table"
+        and type(session.viewPly) == "number"
+        and session.viewPly < #session.ucis then
+        return true
+    end
+    if not isMyTurn(session) then return true end
+    return false
+end
+
+clearArrows = function(app)
+    app = app or state.controller
+    if not app or not app.board then return end
+    pcall(function()
+        app.board:setTint("best_arrow", nil)
+        app.board:setArrow("best_arrow", nil)
+        app.board:setTint("second_best_arrow", nil)
+        app.board:setArrow("second_best_arrow", nil)
+    end)
+end
+
+clearBestArrow = function(app)
+    app = app or state.controller
+    if not app or not app.board then return end
+    pcall(function()
+        app.board:setTint("best_arrow", nil)
+        app.board:setArrow("best_arrow", nil)
+    end)
+end
+
+clearSecondArrow = function(app)
+    app = app or state.controller
+    if not app or not app.board then return end
+    pcall(function()
+        app.board:setTint("second_best_arrow", nil)
+        app.board:setArrow("second_best_arrow", nil)
+    end)
+end
+
+isArrowIntact = function(app, name, fromIndex, toIndex, color)
+    local board = app and app.board
+    if not board then return false end
+    local arrows = board.arrows
+    if type(arrows) ~= "table" then return false end
+    local existing = arrows[name]
+    if type(existing) ~= "table" then return false end
+    if existing.from ~= fromIndex or existing.to ~= toIndex or existing.color ~= color then
+        return false
+    end
+    local parts = existing.parts
+    if type(parts) ~= "table" or #parts == 0 or parts[1] == nil then return false end
+    local p1 = parts[1]
+    if typeof(p1) == "Instance" and p1.Parent == nil then return false end
+    return true
+end
+
+drawArrow = function(app, name, uci, color)
+    if not app or not app.board then return false end
+    if type(uci) ~= "string" or #uci < 4 then return false end
+    local fromIndex = engine.algToIndex64(string.sub(uci, 1, 2))
+    local toIndex = engine.algToIndex64(string.sub(uci, 3, 4))
+    if type(fromIndex) ~= "number" or type(toIndex) ~= "number" then return false end
+
+    if isArrowIntact(app, name, fromIndex, toIndex, color) then
+        return true
+    end
+
+    pcall(function()
+        app.board:setTint(name, fromIndex, color, 0.35)
+        app.board:setArrow(name, fromIndex, toIndex, color, 0.6)
+    end)
+    return true
+end
+
+analyzeVortexBot = function(fen, depth, token)
+    if not (type(bot.buildEngine) == "function" and type(bot.Search) == "table"
+        and type(bot.Search.new) == "function") then
+        return nil
+    end
+
+    local okPos, position = pcall(function() return bot.buildEngine(fen, {}) end)
+    if not okPos or type(position) ~= "table"
+        or type(position.legalMoves) ~= "function"
+        or type(position.moveToUci) ~= "function" then
+        return nil
+    end
+
+    local okSearch, search = pcall(function() return bot.Search.new(position) end)
+    if not okSearch or type(search) ~= "table" or type(search.rootScores) ~= "function" then
+        return nil
+    end
+
+    local deadline = os.clock() + 0.5
+    search.deadline = deadline
+    search.soft = deadline
+    search.slice = 0.004
+    search.sliceStart = os.clock()
+    search.cancelled = function() return state.destroyed or token ~= state.analysisToken end
+    search.multiPV = 2
+
+    local scores
+    local multiScores
+    local completedDepth = 0
+    local multiDepth = 0
+    local maxDepth = math.clamp(math.floor(depth), 2, 18)
+    for d = 1, maxDepth do
+        if state.destroyed or token ~= state.analysisToken or os.clock() >= deadline then
+            break
+        end
+        local okS, s = pcall(function() return search:rootScores(d) end)
+        if not okS or type(s) ~= "table" or #s == 0 then break end
+        scores = s
+        completedDepth = d
+        if #s >= 2 then
+            multiScores = s
+            multiDepth = d
+        end
+        if search.stop then break end
+    end
+
+    if type(multiScores) == "table" and #multiScores >= 2 then
+        scores = multiScores
+        completedDepth = multiDepth
+    end
+
+    if type(scores) ~= "table" or #scores == 0 then
+        return nil
+    end
+
+    table.sort(scores, function(a, b)
+        local sa = tonumber(a and a.score) or 0
+        local sb = tonumber(b and b.score) or 0
+        if sa == sb then return (a and a.move or 0) < (b and b.move or 0) end
+        return sa > sb
+    end)
+
+    local moves = {}
+    local seen = {}
+    for i = 1, #scores do
+        if #moves >= 2 then break end
+        local uci = position:moveToUci(scores[i].move)
+        if type(uci) == "string" and uci ~= "" and not seen[uci] then
+            seen[uci] = true
+            table.insert(moves, {
+                uci = uci,
+                score = tonumber(scores[i].score) or 0,
+                depth = completedDepth,
+                source = "vortex bot"
+            })
+        end
+    end
+
+    return moves
+end
+
+analyzeChessApi = function(fen, token)
+    local requestFn = request or http_request or (typeof(syn) == "table" and syn.request) or (typeof(http) == "table" and http.request)
+    if type(requestFn) ~= "function" then
+        return nil
+    end
+
+    local body = httpService:JSONEncode({
+        fen = fen,
+        depth = math.clamp(math.floor(state.depth), 1, 18),
+        maxThinkingTime = 100,
+        variants = 2
+    })
+
+    local response
+    for attempt = 1, 3 do
+        if state.destroyed or token ~= state.analysisToken then return nil end
+        local ok, resp = pcall(function() return requestFn({
+            Url = "https://chess-api.com/v1",
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = body,
+            Timeout = 5
+        }) end)
+        if ok and type(resp) == "table" and resp.StatusCode == 200 then
+            response = resp
+            break
+        end
+        if attempt < 3 then
+            task.wait(0.4)
+        end
+    end
+
+    if not response then return nil end
+
+    local okDec, data = pcall(function() return httpService:JSONDecode(response.Body) end)
+    if not okDec or type(data) ~= "table" then
+        return nil
+    end
+
+    if type(data.move) ~= "string"
+        or not string.match(data.move, "^[a-h][1-8][a-h][1-8][qrbn]?$") then
+        return nil
+    end
+
+    local moves = {
+        {
+            uci = data.move,
+            score = tonumber(data.score) or 0,
+            depth = tonumber(data.depth) or 0,
+            source = "chess api"
+        }
+    }
+
+    if type(data.moveAlternatives) == "string" then
+        for alt in string.gmatch(data.moveAlternatives, "[^,]+") do
+            alt = string.gsub(alt, "^%s+", "")
+            alt = string.gsub(alt, "%s+$", "")
+            if alt ~= data.move and string.match(alt, "^[a-h][1-8][a-h][1-8][qrbn]?$") then
+                table.insert(moves, { uci = alt, score = 0, depth = 0, source = "chess api" })
+                if #moves >= 2 then break end
+            end
+        end
+    end
+
+    return moves
+end
+
+analyzePosition = function(fen, token)
+    local useChessApiFirst = state.model == "chess api"
+    local first, firstErr = useChessApiFirst and analyzeChessApi(fen, token)
+        or analyzeVortexBot(fen, state.depth, token)
+    if first and #first >= 1 then return first end
+
+    local second, secondErr = useChessApiFirst
+        and analyzeVortexBot(fen, state.depth, token)
+        or analyzeChessApi(fen, token)
+    if second and #second >= 1 then return second end
+
+    return nil, secondErr or firstErr
+end
+
+sendUciMove = function(app, session, fen, uci)
+    if state.destroyed then return false end
+    if not app or app.session ~= session then return false end
+    if currentFen(session) ~= fen then return false end
+    if moveBlockReason(session) then return false end
+
+    if type(uci) ~= "string" or not string.match(uci, "^[a-h][1-8][a-h][1-8][qrbn]?$") then
+        return false
+    end
+
+    local fromIndex = engine.algToIndex64(string.sub(uci, 1, 2))
+    local toIndex = engine.algToIndex64(string.sub(uci, 3, 4))
+    local promoLetter = string.sub(uci, 5, 5)
+    local promoType = promotion_types[promoLetter]
+
+    if type(fromIndex) ~= "number" or type(toIndex) ~= "number" then
+        return false
+    end
+
+    local moveHandler = app.onBoardMove
+    if type(moveHandler) ~= "function" then
+        return false
+    end
+
+    local ok, response = pcall(function() return moveHandler(fromIndex, toIndex, promoType, false) end)
+    if not ok or response == false then
+        return false
+    end
+    return true
+end
+
+playSingleBestMoveNow = function()
+    local app = findController(true)
+    if not app then
+        notify("chess board", "board controller not found", "circle-alert")
+        return
+    end
+    local session, fen = getPosition(app)
+    if not session or not fen or moveBlockReason(session) then
+        notify("not your turn", "wait for your turn on an active board", "circle-alert")
+        return
+    end
+
+    task.spawn(function()
+        local moves = analyzePosition(fen, state.analysisToken)
+        if not moves or #moves == 0 then
+            notify("no move", "could not compute a move", "circle-alert")
+            return
+        end
+        local chosen = (state.autoPlayChoice == "second best" and moves[2] and moves[2].uci) or moves[1].uci
+        if sendUciMove(app, session, fen, chosen) then
+            notify("move played", string.upper(chosen) .. " (" .. moves[1].source .. ")", "check")
+        else
+            notify("move blocked", "could not submit move " .. tostring(chosen), "circle-alert")
+        end
+    end)
+end
+
+runAnalysis = function(app, session, fen, isForAutoplay)
+    if state.destroyed then return false end
+    if state.analysisBusy then
+        return false
+    end
+
+    state.analysisBusy = true
+    state.analysisStartedAt = os.clock()
+    state.analysisToken += 1
+    local token = state.analysisToken
+
+    task.spawn(function()
+        local ok, moves = pcall(function() return analyzePosition(fen, token) end)
+
+        if token ~= state.analysisToken or state.destroyed then
+            state.analysisBusy = false
+            return
+        end
+
+        state.analysisBusy = false
+
+        if not ok then
+            state.lastFailFen = fen
+            state.lastAutoFen = fen
+            return
+        end
+
+        pcall(function()
+            if not moves or #moves == 0 then
+                state.best = nil
+                state.secondBest = nil
+                state.lastFailFen = fen
+                state.lastAutoFen = fen
+                clearArrows(app)
+                return
+            end
+
+            if not app or app.session ~= session or currentFen(session) ~= fen then
+                return
+            end
+
+            state.lastFailFen = nil
+            state.best = { session = session, fen = fen, uci = moves[1].uci }
+            if moves[2] then
+                state.secondBest = { session = session, fen = fen, uci = moves[2].uci }
+            else
+                state.secondBest = nil
+                clearSecondArrow(app)
+            end
+
+            local myTurn = isMyTurn(session)
+
+            if isForAutoplay and state.autoPlay and myTurn then
+                if state.showBest then
+                    drawArrow(app, "best_arrow", state.best.uci, highlight_green)
+                end
+                if state.showSecond and state.secondBest then
+                    drawArrow(app, "second_best_arrow", state.secondBest.uci, highlight_blue)
+                end
+
+                local extraWait = (state.humanizeJitter > 0) and (math.random() * state.humanizeJitter) or 0
+                task.wait(state.playDelay + extraWait)
+                if state.destroyed or token ~= state.analysisToken then return end
+                if not state.autoPlay then return end
+                if not app or app.session ~= session or currentFen(session) ~= fen then return end
+
+                local chosen
+                if state.autoPlayChoice == "second best" and state.secondBest then
+                    chosen = state.secondBest.uci
+                else
+                    chosen = state.best.uci
+                end
+
+                sendUciMove(app, session, fen, chosen)
+                state.lastAutoFen = fen
+            elseif myTurn then
+                if state.showBest then
+                    drawArrow(app, "best_arrow", state.best.uci, highlight_green)
+                end
+                if state.showSecond and state.secondBest then
+                    drawArrow(app, "second_best_arrow", state.secondBest.uci, highlight_blue)
+                end
+                state.lastAutoFen = fen
+            end
+        end)
+    end)
+
+    return true
+end
+
+startWorker = function()
+    if state.workerRunning or state.destroyed then return end
+    state.workerRunning = true
+
+    task.spawn(function()
+        while not state.destroyed and (state.autoPlay or state.showBest or state.showSecond) do
+            pcall(function()
+                if state.analysisBusy and os.clock() - state.analysisStartedAt > 20 then
+                    state.analysisBusy = false
+                    state.analysisToken += 1
+                end
+
+                local app = findController(false)
+                if app then
+                    local session, fen = getPosition(app)
+                    if session then
+                        if state.currentSession ~= session then
+                            state.currentSession = session
+                            state.lastAutoFen = nil
+                            state.lastFailFen = nil
+                            state.best = nil
+                            state.secondBest = nil
+                            clearArrows(app)
+                        end
+
+                        if state.showBest then
+                            if state.best and state.best.session == session and state.best.fen == fen then
+                                drawArrow(app, "best_arrow", state.best.uci, highlight_green)
+                            else
+                                clearBestArrow(app)
+                            end
+                        end
+
+                        if state.showSecond then
+                            if state.secondBest and state.secondBest.session == session and state.secondBest.fen == fen then
+                                drawArrow(app, "second_best_arrow", state.secondBest.uci, highlight_blue)
+                            else
+                                clearSecondArrow(app)
+                            end
+                        end
+
+                        if fen then
+                            local myTurn = isMyTurn(session)
+                            local hasCached = state.best
+                                and state.best.session == session
+                                and state.best.fen == fen
+
+                            local canPlay = state.autoPlay and myTurn
+                                and not moveBlockReason(session)
+                            local needsPlay = canPlay and state.lastAutoFen ~= fen
+                                and state.lastFailFen ~= fen
+                            local canShowArrow = (state.showBest or state.showSecond)
+                                and myTurn and not state.autoPlay
+                            local needsAnalyzeForArrow = canShowArrow and not hasCached
+                                and state.lastFailFen ~= fen
+
+                            if not state.analysisBusy and (needsPlay or needsAnalyzeForArrow) then
+                                if needsPlay then
+                                    state.lastAutoFen = fen
+                                    runAnalysis(app, session, fen, true)
+                                else
+                                    runAnalysis(app, session, fen, false)
+                                end
+                            end
+                        end
+                    end
+                end
+            end)
+            task.wait(0.05)
+        end
+
+        state.workerRunning = false
+        if not state.destroyed and (state.autoPlay or state.showBest or state.showSecond) then
+            startWorker()
+        end
+    end)
+end
+
+if state.autoPlay or state.showBest or state.showSecond then
+    startWorker()
+end
+
+print("enhanced chess bot loaded")
